@@ -1,24 +1,22 @@
-name: Build & Deploy Disputes Portal
+name: Build & Deploy
 
-# Regenerates the static site from HubSpot and publishes it to GitHub Pages.
+# Publishes one page of text read from the PAGE_CONTENT Doppler secret.
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch: {}
-  # Refresh the public record daily so status changes in HubSpot appear
-  # without a manual push. Adjust or remove as needed.
-  schedule:
-    - cron: '17 6 * * *'
+  # Lets a Doppler webhook rebuild the site as soon as PAGE_CONTENT changes
+  # (POST /repos/{owner}/{repo}/dispatches with event_type "doppler-update").
+  repository_dispatch:
+    types: [doppler-update]
 
-# Allow the workflow to publish to GitHub Pages.
 permissions:
   contents: read
   pages: write
   id-token: write
 
-# Never run two deploys at once; let an in-progress run finish.
 concurrency:
   group: pages
   cancel-in-progress: false
@@ -33,28 +31,21 @@ jobs:
         with:
           node-version: 22
 
-      # Installs the `doppler` CLI so secrets can be injected at build time.
       - name: Install Doppler CLI
         uses: dopplerhq/cli-action@v3
 
-      - name: Build site (Doppler injects HUBSPOT_SERVICE_KEY)
+      - name: Build site (Doppler injects PAGE_CONTENT)
         env:
           DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
           IS_PR: ${{ github.event_name == 'pull_request' }}
         run: |
           if [ -n "$DOPPLER_TOKEN" ]; then
-            echo "Building with live HubSpot data via Doppler."
-            doppler run -- node scripts/build.mjs
+            REQUIRE_LIVE_DATA=true doppler run -- node scripts/build.mjs
           elif [ "$IS_PR" = "true" ]; then
-            # Pull requests never deploy, so a credential-free build is a valid
-            # way to validate the templates against placeholder data.
-            echo "::warning::DOPPLER_TOKEN not set — building from sample data (PR validation only)."
+            echo "::warning::DOPPLER_TOKEN not set — building with placeholder text (PR validation only)."
             node scripts/build.mjs
           else
-            # This branch WOULD have deployed. Building from mock data here
-            # would publish fictional placeholder matters to the live public
-            # site, so fail instead and leave the last good deploy in place.
-            echo "::error::DOPPLER_TOKEN is not set. Refusing to publish sample data to the live site."
+            echo "::error::DOPPLER_TOKEN is not set. Refusing to publish placeholder text."
             exit 1
           fi
 
@@ -64,7 +55,7 @@ jobs:
           path: dist
 
   deploy:
-    # Publish only for real pushes/schedules/manual runs — not for PR previews.
+    # Publish only for pushes to main and manual runs — not for PR previews.
     if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest

@@ -1,158 +1,116 @@
-// Build entrypoint: fetch legal-dispute data from HubSpot (or mock), transform
-// it into a public-safe shape, and emit a fully static site into dist/.
+// Build entrypoint: render one page of text from a JSON document stored in
+// Doppler, and emit it as a static site into dist/.
 //
-//   node scripts/build.mjs
+//   doppler run -- node scripts/build.mjs
 //
-// In CI this is run as `doppler run -- node scripts/build.mjs`, so Doppler
-// injects HUBSPOT_SERVICE_KEY (and any SITE_*/PUBLISH_* overrides) into the
-// environment.
+// The JSON lives in the Doppler secret PAGE_CONTENT (override the name with
+// PAGE_CONTENT_SECRET). Format:
+//
+//   {
+//     "title": "Page heading",
+//     "body": "First paragraph.\n\nSecond paragraph."
+//   }
+//
+// "body" may also be an array of paragraph strings. A blank line starts a new
+// paragraph; a single line break is kept as a line break. All text is shown as
+// plain text: HTML in it is displayed literally, never run.
+//
+// Without the secret the build uses placeholder text, except when
+// REQUIRE_LIVE_DATA=true (production), where it fails so the live site is
+// never replaced with placeholder text.
 
-import { mkdir, writeFile, copyFile, readdir } from 'node:fs/promises';
+import { mkdir, writeFile, copyFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
-import {
-  config,
-  FALLBACK_STAGES,
-  STAGE_LABEL_OVERRIDES,
-  stateForStageLabel,
-} from './config.mjs';
-import {
-  fetchDisputeDeals,
-  fetchPipelineStages,
-  loadMockDeals,
-  hasToken,
-} from './hubspot.mjs';
-import { renderPage } from './render.mjs';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const ROOT = join(__dirname, '..');
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DIST = join(ROOT, 'dist');
-const SRC = join(ROOT, 'src');
 
-/** Strip HTML tags and collapse whitespace from HubSpot rich-text content. */
-function toPlainText(html = '') {
-  return html
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+const SECRET = (process.env.PAGE_CONTENT_SECRET ?? '').trim() || 'PAGE_CONTENT';
+const PLACEHOLDER = {
+  title: 'Placeholder',
+  body: 'This text appears only in local and pull-request builds without the PAGE_CONTENT secret.',
+};
 
-/** Build a public reference number that never exposes the raw record id. */
-function referenceFor(id) {
-  const digits = String(id).replace(/\D/g, '');
-  const tail = digits.slice(-6).padStart(6, '0');
-  return `${config.publish.referencePrefix}-${tail}`;
-}
+const escapeHtml = (s) =>
+  String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
-/** Format a deal amount as a plain USD figure, or null when not publishable. */
-function amountFor(raw) {
-  if (!config.publish.includeAmounts) return null;
-  const n = Number(raw);
-  if (!raw || Number.isNaN(n) || n <= 0) return null;
-  return n.toLocaleString('en-US', {
-    style: 'currency',
-    currency: 'USD',
-    maximumFractionDigits: 0,
-  });
-}
-
-/** Resolve a stage id to its public label and semantic state. */
-function stageFor(stageId, stageMap) {
-  const override = STAGE_LABEL_OVERRIDES[stageId];
-
-  if (stageMap && stageMap[stageId]) {
-    const label = override || stageMap[stageId].label;
-    // State always derives from HubSpot's real label, not the public override,
-    // so "Closed Won" still colours as closed after being relabelled.
-    return { statusLabel: label, state: stateForStageLabel(stageMap[stageId].label) };
-  }
-  if (FALLBACK_STAGES[stageId]) {
-    const { label, state } = FALLBACK_STAGES[stageId];
-    return { statusLabel: override || label, state };
-  }
-  return { statusLabel: 'On Record', state: 'open' };
-}
-
-/** Map a HubSpot deal into the public dispute shape used by the template. */
-function toDispute(deal, stageMap) {
-  const p = deal.properties || {};
-  const { statusLabel, state } = stageFor(p.dealstage, stageMap);
-
-  return {
-    reference: referenceFor(p.hs_object_id || deal.id),
-    subject: p.dealname || 'Untitled Matter',
-    description: config.publish.includeDescriptions ? toPlainText(p.description || '') : '',
-    statusLabel,
-    state,
-    amount: amountFor(p.amount),
-    filed: p.createdate || null,
-    updated: p.hs_lastmodifieddate || null,
-    closed: state === 'closed' ? p.closedate || null : null,
-  };
-}
-
-async function copyStatic() {
-  const files = await readdir(SRC);
-  await Promise.all(files.map((f) => copyFile(join(SRC, f), join(DIST, f))));
-
-  // Preserve the custom-domain file for GitHub Pages.
-  if (existsSync(join(ROOT, 'CNAME'))) {
-    await copyFile(join(ROOT, 'CNAME'), join(DIST, 'CNAME'));
-  }
-}
-
-async function main() {
-  const live = hasToken();
-  console.log(live
-    ? '🔐 HUBSPOT_SERVICE_KEY detected — fetching live data from HubSpot.'
-    : 'ℹ️  No HUBSPOT_SERVICE_KEY — building from mock/disputes.sample.json.');
-
-  let deals;
-  let stageMap = null;
-  if (live) {
-    // Stage labels are optional, so fetch them first and let a scope failure
-    // there degrade to built-in labels rather than racing the required call.
-    stageMap = await fetchPipelineStages();
-    deals = await fetchDisputeDeals();
-  } else {
-    deals = await loadMockDeals();
+/** Read and validate the page content; errors never echo the secret's value. */
+function loadContent() {
+  const raw = (process.env[SECRET] ?? '').trim();
+  if (!raw) {
+    if (process.env.REQUIRE_LIVE_DATA === 'true') {
+      throw new Error(`Doppler secret ${SECRET} is not set. Refusing to publish placeholder text.`);
+    }
+    console.log(`ℹ️  No ${SECRET} — building with placeholder text.`);
+    return PLACEHOLDER;
   }
 
-  const disputes = deals
-    .map((d) => toDispute(d, stageMap))
-    .sort((a, b) => new Date(b.filed || 0) - new Date(a.filed || 0));
-
-  const meta = {
-    generatedAt: new Date().toISOString(),
-    source: live ? 'HubSpot (live)' : 'sample data',
-    count: disputes.length,
-  };
-
-  await mkdir(DIST, { recursive: true });
-  await copyStatic();
-  await writeFile(join(DIST, 'index.html'), renderPage(disputes, meta), 'utf8');
-  // Machine-readable copy for transparency / future consumers.
-  await writeFile(
-    join(DIST, 'data.json'),
-    JSON.stringify({ meta, disputes }, null, 2),
-    'utf8'
-  );
-
-  console.log(
-    `✅ Built ${disputes.length} matter(s) → ${DIST}` +
-      `\n   descriptions: ${config.publish.includeDescriptions ? 'published' : 'withheld'}` +
-      `, amounts: ${config.publish.includeAmounts ? 'published' : 'withheld'}`
-  );
+  let c;
+  try {
+    c = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Doppler secret ${SECRET} is not valid JSON (${err.message}).`);
+  }
+  if (!c || typeof c !== 'object' || Array.isArray(c)) {
+    throw new Error(`Doppler secret ${SECRET} must be a JSON object with "title" and "body".`);
+  }
+  const bodyOk =
+    (typeof c.body === 'string' && c.body.trim()) ||
+    (Array.isArray(c.body) && c.body.length && c.body.every((p) => typeof p === 'string'));
+  if (!bodyOk) {
+    throw new Error(`Doppler secret ${SECRET}: "body" must be a non-empty string or an array of strings.`);
+  }
+  if (c.title !== undefined && typeof c.title !== 'string') {
+    throw new Error(`Doppler secret ${SECRET}: "title" must be a string.`);
+  }
+  console.log(`🔐 Building from Doppler secret ${SECRET}.`);
+  return c;
 }
 
-main().catch((err) => {
-  console.error(`❌ Build failed: ${err.message}`);
-  // Exit non-zero so the deploy job is skipped and the last good site stays up.
-  process.exit(1);
-});
+/** Turn body text into escaped <p> elements. */
+function paragraphs(body) {
+  const parts = Array.isArray(body) ? body : body.split(/\n\s*\n/);
+  return parts
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => `    <p>${p.split('\n').map(escapeHtml).join('<br>\n')}</p>`)
+    .join('\n');
+}
+
+const content = loadContent();
+const title = (content.title ?? '').trim();
+
+const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>${escapeHtml(title || 'disputes.matt-schober.com')}</title>
+  <style>
+    body {
+      margin: 0; padding: 3rem 1.25rem;
+      font-family: "Times New Roman", Times, serif; font-size: 1.15rem; line-height: 1.6;
+      color: #1a1a1a; background: #fff;
+    }
+    main { max-width: 40rem; margin: 0 auto; }
+    h1 { font-size: 2rem; font-weight: normal; margin: 0 0 1.5rem; }
+    p { margin: 0 0 1.1rem; }
+  </style>
+</head>
+<body>
+  <main>
+${title ? `    <h1>${escapeHtml(title)}</h1>\n` : ''}${paragraphs(content.body)}
+  </main>
+</body>
+</html>
+`;
+
+await mkdir(DIST, { recursive: true });
+await writeFile(join(DIST, 'index.html'), html, 'utf8');
+await writeFile(join(DIST, 'robots.txt'), 'User-agent: *\nDisallow: /\n', 'utf8');
+// Preserve the custom-domain file for GitHub Pages.
+if (existsSync(join(ROOT, 'CNAME'))) await copyFile(join(ROOT, 'CNAME'), join(DIST, 'CNAME'));
+console.log(`✅ Built page → ${DIST}`);
