@@ -1,12 +1,16 @@
 name: Build & Deploy
 
-# Publishes a single page that links to HubSpot. No secrets are needed.
+# Publishes one page of text read from the PAGE_CONTENT Doppler secret.
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch: {}
+  # Lets a Doppler webhook rebuild the site as soon as PAGE_CONTENT changes
+  # (POST /repos/{owner}/{repo}/dispatches with event_type "doppler-update").
+  repository_dispatch:
+    types: [doppler-update]
 
 permissions:
   contents: read
@@ -27,8 +31,23 @@ jobs:
         with:
           node-version: 22
 
-      - name: Build site
-        run: node scripts/build.mjs
+      - name: Install Doppler CLI
+        uses: dopplerhq/cli-action@v3
+
+      - name: Build site (Doppler injects PAGE_CONTENT)
+        env:
+          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+        run: |
+          if [ -n "$DOPPLER_TOKEN" ]; then
+            REQUIRE_LIVE_DATA=true doppler run -- node scripts/build.mjs
+          elif [ "$IS_PR" = "true" ]; then
+            echo "::warning::DOPPLER_TOKEN not set — building with placeholder text (PR validation only)."
+            node scripts/build.mjs
+          else
+            echo "::error::DOPPLER_TOKEN is not set. Refusing to publish placeholder text."
+            exit 1
+          fi
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
