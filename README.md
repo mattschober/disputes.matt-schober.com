@@ -3,15 +3,16 @@
 Public **Legal Disputes Portal** for the Matt Schober brand — a transparent,
 static record of legal matters and disputes.
 
-The site is generated **at build time** from a single
-[Doppler](https://www.doppler.com/) secret, `DISPUTES_DATA`, that holds the list
-of matters as JSON, and is published to GitHub Pages. To add, update or remove
-a matter, edit that secret in Doppler; the site rebuilds on the next run. There
+The site is generated **at build time** from
+[Doppler](https://www.doppler.com/) secrets, one per matter, named
+`DISPUTE_<id>`, and is published to GitHub Pages. To add, update or remove a
+matter, add, edit or delete its secret in Doppler; the site rebuilds on the
+next run. There
 is no CRM or API call anywhere: Doppler injects the secret on the build server,
 and the browser only ever sees pre-rendered HTML.
 
 ```
-Doppler (DISPUTES_DATA) ──▶ GitHub Actions ──▶ node scripts/build.mjs ──▶ dist/ ──▶ Pages
+Doppler (DISPUTE_*)     ──▶ GitHub Actions ──▶ node scripts/build.mjs ──▶ dist/ ──▶ Pages
                               └─ runs on push to main, daily cron, manual dispatch,
                                  or a Doppler webhook (repository_dispatch)
 ```
@@ -34,7 +35,7 @@ with real consequences for people who did not opt in.
 | Publish descriptions | `PUBLISH_DESCRIPTIONS` | `false` | Descriptions are treated as internal notes unless turned on. |
 | Publish amounts | `PUBLISH_AMOUNTS` | `false` | Off by default — a dollar figure next to a name reads as a judgment owed. |
 | Public reference numbers | `REFERENCE_PREFIX` | `MS` | Cards show a reference derived from the matter's `id` (e.g. `MS-681101`), or the matter's own `reference` if given. |
-| No sample data in production | workflow | on | On `main`, cron or manual runs, a missing `DISPUTES_DATA` fails the build instead of publishing placeholder matters. |
+| No sample data in production | workflow | on | On `main`, cron or manual runs, finding no dispute secrets fails the build instead of publishing placeholder matters. |
 
 A status of `Closed Won` or `Closed Lost` is shown as a neutral **Closed**.
 
@@ -42,22 +43,34 @@ A status of `Closed Won` or `Closed Lost` is shown as a neutral **Closed**.
 
 ## Data format
 
-`DISPUTES_DATA` is JSON: either an array of matters or `{ "disputes": [...] }`.
-[`mock/disputes.sample.json`](mock/disputes.sample.json) is a working example.
+Each matter is one Doppler secret named `DISPUTE_<id>` whose value is a JSON
+object:
 
 ```json
 {
-  "disputes": [
-    {
-      "id": "195155681005",
-      "caption": "Party A vs Party B",
-      "status": "Court Active",
-      "opened": "2025-10-22",
-      "updated": "2026-07-21"
-    }
-  ]
+  "id": "195155681005",
+  "caption": "Party A vs Party B",
+  "status": "Court Active",
+  "opened": "2025-10-22",
+  "updated": "2026-07-21"
 }
 ```
+
+If `id` is left out, the part of the secret name after `DISPUTE_` is used.
+
+To add one from a file, put it in Doppler's upload format (the value is the
+matter as a JSON string) and run
+`doppler secrets upload --project disputes-matt-schober-com --config prd <file>.json`,
+or paste the value into a new secret in the Doppler dashboard:
+
+```json
+{ "DISPUTE_195155681005": "{\"id\": \"195155681005\", \"caption\": \"Party A vs Party B\", \"status\": \"Court Active\"}" }
+```
+
+A single `DISPUTES_DATA` secret holding every matter (an array, or
+`{ "disputes": [...] }`, as in
+[`mock/disputes.sample.json`](mock/disputes.sample.json)) is also read and can
+be combined with `DISPUTE_*` secrets. The same matter may not appear twice.
 
 | Field | Required | Notes |
 | --- | --- | --- |
@@ -112,8 +125,8 @@ deploy).
 
 ## Deployment setup (one-time)
 
-1. **Doppler** — in project `disputes-matt-schober-com` / config `prd`, add a
-   secret `DISPUTES_DATA` holding the matter list. Add any `SITE_*` /
+1. **Doppler** — in project `disputes-matt-schober-com` / config `prd`, add one
+   `DISPUTE_<id>` secret per matter. Add any `SITE_*` /
    `PUBLISH_*` overrides here too. Generate a **service token** for the config
    (this is the `DOPPLER_TOKEN` used by CI).
 2. **GitHub** — add the Doppler service token as a repository secret named
@@ -134,12 +147,13 @@ Doppler webhook. Pull requests build for validation but do not deploy.
 
 ## Troubleshooting
 
-**`DISPUTES_DATA is not valid JSON` / `has N problem(s)`.** Fix the listed
-entries in Doppler and re-run the workflow. The deploy job is skipped, so the
-previously published site stays up.
+**`Doppler secret DISPUTE_… is not valid JSON` / `has N problem(s)`.** Fix
+that secret in Doppler and re-run the workflow. The deploy job is skipped, so
+the previously published site stays up.
 
-**`DISPUTES_DATA is not set in Doppler`.** The `DOPPLER_TOKEN` repo secret is
-missing, or scoped to a config without `DISPUTES_DATA`.
+**`No DISPUTE_* or DISPUTES_DATA secrets found in Doppler`.** The
+`DOPPLER_TOKEN` repo secret is missing, or scoped to a config without the
+dispute secrets.
 
 ---
 
@@ -148,7 +162,7 @@ missing, or scoped to a config without `DISPUTES_DATA`.
 ```
 scripts/
   config.mjs     # all portal/site configuration + env overrides
-  source.mjs     # read + validate DISPUTES_DATA (or the mock file)
+  source.mjs     # read + validate DISPUTE_* / DISPUTES_DATA secrets (or the mock file)
   build.mjs      # transform matters -> public cards, render, emit dist/
   render.mjs     # HTML template
   serve.mjs      # local static preview server

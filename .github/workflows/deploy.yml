@@ -1,6 +1,6 @@
 name: Build & Deploy Disputes Portal
 
-# Regenerates the static site from the DISPUTES_DATA Doppler secret and
+# Regenerates the static site from the Doppler dispute secrets and
 # publishes it to GitHub Pages.
 on:
   push:
@@ -8,7 +8,7 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch: {}
-  # Lets a Doppler webhook rebuild the site as soon as DISPUTES_DATA changes
+  # Lets a Doppler webhook rebuild the site as soon as a dispute secret changes
   # (POST /repos/{owner}/{repo}/dispatches with event_type "doppler-update").
   repository_dispatch:
     types: [doppler-update]
@@ -41,15 +41,15 @@ jobs:
       - name: Install Doppler CLI
         uses: dopplerhq/cli-action@v3
 
-      - name: Build site (Doppler injects DISPUTES_DATA)
+      - name: Build site (Doppler injects the dispute secrets)
         env:
           DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
           IS_PR: ${{ github.event_name == 'pull_request' }}
         run: |
           if [ -n "$DOPPLER_TOKEN" ]; then
-            echo "Building from the DISPUTES_DATA secret via Doppler."
-            # Fail rather than fall back to sample data if the secret is missing.
-            doppler run -- sh -c 'test -n "$DISPUTES_DATA" || { echo "::error::DISPUTES_DATA is not set in Doppler. Refusing to publish sample data."; exit 1; }; node scripts/build.mjs'
+            echo "Building from Doppler dispute secrets."
+            # Fail rather than fall back to sample data if no dispute secrets exist.
+            REQUIRE_LIVE_DATA=true doppler run -- node scripts/build.mjs
           elif [ "$IS_PR" = "true" ]; then
             # Pull requests never deploy, so a credential-free build is a valid
             # way to validate the templates against placeholder data.

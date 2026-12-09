@@ -5,7 +5,7 @@
 //   node scripts/build.mjs
 //
 // In CI this is run as `doppler run -- node scripts/build.mjs`, so Doppler
-// injects DISPUTES_DATA (and any SITE_*/PUBLISH_* overrides) into the
+// injects the DISPUTE_* / DISPUTES_DATA secrets (and any SITE_*/PUBLISH_* overrides) into the
 // environment.
 
 import { mkdir, writeFile, copyFile, readdir } from 'node:fs/promises';
@@ -93,9 +93,14 @@ async function copyStatic() {
 
 async function main() {
   const live = hasSecretData();
+  if (!live && process.env.REQUIRE_LIVE_DATA === 'true') {
+    throw new Error(
+      'No DISPUTE_* or DISPUTES_DATA secrets found in Doppler. Refusing to publish sample data.'
+    );
+  }
   console.log(live
-    ? `🔐 ${config.data.secretName} detected — building from the Doppler secret.`
-    : `ℹ️  No ${config.data.secretName} — building from mock/disputes.sample.json.`);
+    ? '🔐 Building from Doppler secrets.'
+    : 'ℹ️  No Doppler dispute secrets — building from mock/disputes.sample.json.');
 
   const disputes = (await loadMatters())
     .map(toDispute)

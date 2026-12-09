@@ -1,13 +1,16 @@
 // Dispute data source for the build.
 //
-// The list of matters lives in a single Doppler secret (DISPUTES_DATA by
-// default) holding JSON. Doppler injects it into the environment at build time
+// Matters live in Doppler and are injected into the environment at build time
 // via `doppler run`, so the data is never committed to this repo and never
-// fetched from the browser. When the secret is absent, the build falls back to
-// mock/disputes.sample.json so the site stays buildable without credentials.
+// fetched from the browser. Two forms are read, and may be combined:
 //
-// Accepted shapes for the secret:
-//   { "disputes": [ { ...matter }, ... ] }   or   [ { ...matter }, ... ]
+//   DISPUTE_<id>    one secret per matter, holding a single matter object.
+//                   If the object has no "id", the part after DISPUTE_ is used.
+//   DISPUTES_DATA   one secret holding every matter:
+//                   { "disputes": [ {...}, ... ] }  or  [ {...}, ... ]
+//
+// When neither is present, the build falls back to mock/disputes.sample.json
+// so the site stays buildable without credentials.
 //
 // Matter fields:
 //   id           required unless `reference` is given; any stable string. Used
@@ -32,8 +35,19 @@ import { config } from './config.mjs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MOCK_PATH = join(__dirname, '..', 'mock', 'disputes.sample.json');
 
-/** True when the Doppler secret holding the dispute list is present. */
-export const hasSecretData = () => Boolean(config.data.secretValue);
+const PER_MATTER_PREFIX = 'DISPUTE_';
+
+/** Env vars holding one matter each, sorted by name for a stable order. */
+function perMatterSecrets() {
+  return Object.keys(process.env)
+    .filter((k) => k.startsWith(PER_MATTER_PREFIX) && k.length > PER_MATTER_PREFIX.length)
+    .filter((k) => (process.env[k] ?? '').trim())
+    .sort();
+}
+
+/** True when any matter data from Doppler is present. */
+export const hasSecretData = () =>
+  Boolean(config.data.secretValue) || perMatterSecrets().length > 0;
 
 /**
  * Parse and validate the matter list. Errors name the problem and the entry
@@ -89,10 +103,49 @@ export function parseMatters(raw, sourceName) {
   return kept;
 }
 
-/** Load matters from the Doppler secret, or from the sample file without it. */
-export async function loadMatters() {
-  if (hasSecretData()) {
-    return parseMatters(config.data.secretValue, `Doppler secret ${config.data.secretName}`);
+/** Parse one DISPUTE_<id> secret into a single matter. */
+function parseOneMatter(name) {
+  let m;
+  try {
+    m = JSON.parse(process.env[name]);
+  } catch (err) {
+    throw new Error(`Doppler secret ${name} is not valid JSON (${err.message}).`);
   }
-  return parseMatters(await readFile(MOCK_PATH, 'utf8'), 'mock/disputes.sample.json');
+  if (!m || typeof m !== 'object' || Array.isArray(m)) {
+    throw new Error(`Doppler secret ${name} must hold a single matter object.`);
+  }
+  if (!String(m.id ?? '').trim() && !String(m.reference ?? '').trim()) {
+    m = { ...m, id: name.slice(PER_MATTER_PREFIX.length) };
+  }
+  return { name, matter: m };
+}
+
+/** Load matters from Doppler secrets, or from the sample file without them. */
+export async function loadMatters() {
+  if (!hasSecretData()) {
+    return parseMatters(await readFile(MOCK_PATH, 'utf8'), 'mock/disputes.sample.json');
+  }
+
+  const matters = [];
+  const singles = perMatterSecrets().map(parseOneMatter);
+  for (const { name, matter } of singles) {
+    matters.push(...parseMatters(JSON.stringify([matter]), `Doppler secret ${name}`));
+  }
+  if (singles.length) console.log(`🔐 Read ${singles.length} DISPUTE_* secret(s).`);
+
+  if (config.data.secretValue) {
+    matters.push(
+      ...parseMatters(config.data.secretValue, `Doppler secret ${config.data.secretName}`)
+    );
+  }
+
+  const seen = new Set();
+  for (const m of matters) {
+    const key = String(m.reference || m.id);
+    if (seen.has(key)) {
+      throw new Error(`Matter "${key}" appears more than once across the Doppler secrets.`);
+    }
+    seen.add(key);
+  }
+  return matters;
 }
