@@ -113,7 +113,7 @@ doppler setup               # select project + config (see doppler.yaml)
 doppler run -- npm run build
 ```
 
-When `DISPUTES_DATA` is absent, the build falls back to
+When no dispute secrets are set, the build falls back to
 [`mock/disputes.sample.json`](mock/disputes.sample.json) so the site is always
 buildable and previewable. Every party in that file is fictional — real matters
 live only in Doppler and are never committed to this repo.
