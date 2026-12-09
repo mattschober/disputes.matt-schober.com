@@ -3,16 +3,17 @@
 Public **Legal Disputes Portal** for the Matt Schober brand — a transparent,
 static record of legal matters and disputes.
 
-The site is generated **at build time** from HubSpot and published to GitHub
-Pages. There is **no client-side API access**: the HubSpot token stays on the
-build server (injected by [Doppler](https://www.doppler.com/)), and the browser
-only ever sees pre-rendered HTML. This keeps a private API token off a public
-website while still driving the page from live CRM data.
+The site is generated **at build time** from a single
+[Doppler](https://www.doppler.com/) secret, `DISPUTES_DATA`, that holds the list
+of matters as JSON, and is published to GitHub Pages. To add, update or remove
+a matter, edit that secret in Doppler; the site rebuilds on the next run. There
+is no CRM or API call anywhere: Doppler injects the secret on the build server,
+and the browser only ever sees pre-rendered HTML.
 
 ```
-HubSpot (Deals ▸ Disputes pipeline) ──▶ GitHub Actions ──▶ node scripts/build.mjs ──▶ dist/ ──▶ Pages
-                                          │  (Doppler injects HUBSPOT_SERVICE_KEY)
-                                          └─ runs on push to main, daily cron, or manual dispatch
+Doppler (DISPUTES_DATA) ──▶ GitHub Actions ──▶ node scripts/build.mjs ──▶ dist/ ──▶ Pages
+                              └─ runs on push to main, daily cron, manual dispatch,
+                                 or a Doppler webhook (repository_dispatch)
 ```
 
 ---
@@ -27,50 +28,61 @@ with real consequences for people who did not opt in.
 
 **Controls built in to limit exposure:**
 
-| Control | Env var | Default | Effect |
+| Control | Where | Default | Effect |
 | --- | --- | --- | --- |
-| Pipeline restriction | *(code)* | on | **Primary gate.** Only deals in the Disputes pipeline are eligible. Enforced server-side in the HubSpot query *and* again locally in `enforcePipeline()`, so the consulting pipeline can never reach the site even if the query filter breaks. |
-| Publication marker gate | `PUBLISH_REQUIRE_MARKER` | `false` | Optional second gate. When `true`, only deals whose marker property equals the marker value are published. |
-| Marker property / value | `PUBLISH_MARKER_PROPERTY` / `PUBLISH_MARKER_VALUE` | `publish_to_portal` / `true` | Which HubSpot property opts a deal in. The property must exist on Deals first — filtering on a missing property makes the Search API return `400`. |
-| Publish descriptions | `PUBLISH_DESCRIPTIONS` | `false` | Deal descriptions here are internal working notes, not public copy. Off by default. |
+| Per-matter opt-out | `"publish": false` on a matter | published | Keeps a matter in Doppler but off the site. |
+| Publish descriptions | `PUBLISH_DESCRIPTIONS` | `false` | Descriptions are treated as internal notes unless turned on. |
 | Publish amounts | `PUBLISH_AMOUNTS` | `false` | Off by default — a dollar figure next to a name reads as a judgment owed. |
-| Public reference numbers | `REFERENCE_PREFIX` | `MS` | Cards show a derived reference (e.g. `MS-681101`), never the raw HubSpot record id. |
+| Public reference numbers | `REFERENCE_PREFIX` | `MS` | Cards show a reference derived from the matter's `id` (e.g. `MS-681101`), or the matter's own `reference` if given. |
+| No sample data in production | workflow | on | On `main`, cron or manual runs, a missing `DISPUTES_DATA` fails the build instead of publishing placeholder matters. |
 
-`Closed Won` and `Closed Lost` are both relabelled to a neutral **Closed** on the
-public page; the win/loss distinction stays in HubSpot. Badge colour still
-derives from the real stage.
+A status of `Closed Won` or `Closed Lost` is shown as a neutral **Closed**.
 
 ---
 
-## Data model
+## Data format
 
-Disputes are modelled on HubSpot **Deals** (object `0-3`). A deal is
-"classified as a dispute" by living in the **Disputes** pipeline (id `default`)
-of portal `244055979`. The portal's other pipeline —
-`1310445295`, "Consulting Project Opportunities" — holds recruiting and
-consulting leads and is **never** published.
+`DISPUTES_DATA` is JSON: either an array of matters or `{ "disputes": [...] }`.
+[`mock/disputes.sample.json`](mock/disputes.sample.json) is a working example.
 
-| Portal card | HubSpot property |
+```json
+{
+  "disputes": [
+    {
+      "id": "195155681005",
+      "caption": "Party A vs Party B",
+      "status": "Court Active",
+      "opened": "2025-10-22",
+      "updated": "2026-07-21"
+    }
+  ]
+}
+```
+
+| Field | Required | Notes |
+| --- | --- | --- |
+| `id` | yes, unless `reference` is set | Any stable string; only used to derive the public reference number. Keep it unchanged so references stay stable. |
+| `reference` | no | Overrides the derived reference verbatim. |
+| `caption` | yes | Card title, e.g. `Party A vs Party B`. |
+| `status` | yes | Free text. Badge colour comes from keywords (below). |
+| `opened` / `updated` | no | Dates, `YYYY-MM-DD` or ISO 8601. |
+| `closed` | no | Shown only when the status reads as closed. |
+| `description` | no | Published only with `PUBLISH_DESCRIPTIONS=true`. |
+| `amount` | no | Number; published only with `PUBLISH_AMOUNTS=true`. |
+| `publish` | no | `false` hides the matter. Default `true`. |
+
+Status keywords map to badge states:
+
+| Status contains | State |
 | --- | --- |
-| Status badge | `dealstage` (live stage labels fetched at build time) |
-| Title | `dealname` (the case caption) |
-| Description | `description`, HTML stripped — withheld unless `PUBLISH_DESCRIPTIONS=true` |
-| Amount at Issue | `amount` — withheld unless `PUBLISH_AMOUNTS=true` |
-| Opened | `createdate` (when the record was created in the CRM, which may differ from the filing date) |
-| Last Updated | `hs_lastmodifieddate` |
-| Closed | `closedate`, shown only on closed matters |
+| closed, resolved, settled, dismissed, withdrawn, judgment | `closed` |
+| hold, waiting, await, stayed, paused | `waiting` |
+| court, review, progress, active, sent, filed, hearing | `active` |
+| anything else (e.g. "Dispute Identified") | `open` |
 
-Disputes-pipeline stages map to semantic states that drive badge colour:
-
-| Stage | State |
-| --- | --- |
-| Dispute Identified | `open` |
-| Communications Sent · Court Active · Post Court | `active` |
-| Hold | `waiting` |
-| Closed Won · Closed Lost | `closed` |
-
-Renaming or adding stages keeps working: the build falls back to matching stage
-labels by keyword (`stateForStageLabel`).
+The build validates the secret and fails with a list of problems (entry number
+and field, never the secret's contents) if anything is wrong, so a typo in
+Doppler leaves the last good site up rather than publishing a broken one.
 
 ---
 
@@ -83,65 +95,51 @@ No dependencies are required to build (Node ≥ 20, native `fetch`).
 node scripts/build.mjs      # or: npm run build
 npm run serve               # http://localhost:8080
 
-# Build from live HubSpot data via Doppler:
+# Build from the real list via Doppler:
 doppler setup               # select project + config (see doppler.yaml)
 doppler run -- npm run build
 ```
 
-When `HUBSPOT_SERVICE_KEY` is absent, the build falls back to
+When `DISPUTES_DATA` is absent, the build falls back to
 [`mock/disputes.sample.json`](mock/disputes.sample.json) so the site is always
 buildable and previewable. Every party in that file is fictional — real matters
-live only in HubSpot and are never committed to this repo.
+live only in Doppler and are never committed to this repo.
 
 In CI, the sample-data fallback is allowed **only on pull requests** (which never
-deploy). On `main`, cron, or manual runs a missing `DOPPLER_TOKEN` fails the
-build rather than publishing placeholder matters to the live site.
+deploy).
 
 ---
 
 ## Deployment setup (one-time)
 
-1. **HubSpot** — create a Private App with the `crm.objects.deals.read` scope
-   (add `crm.pipelines.read` for live stage labels) and copy its access token.
-   It must be a **Private App token from portal 244055979** — a developer API
-   key cannot read CRM records and will fail with `MISSING_SCOPES`.
-2. **Doppler** — in project `disputes-matt-schober-com` / config `prd`, add a
-   secret `HUBSPOT_SERVICE_KEY` with that value. Add any `SITE_*` / `PUBLISH_*`
-   overrides here too. Generate a **service token** for the config (this is the
-   `DOPPLER_TOKEN` used by CI — distinct from the HubSpot key).
-3. **GitHub** — add the Doppler service token as a repository secret named
+1. **Doppler** — in project `disputes-matt-schober-com` / config `prd`, add a
+   secret `DISPUTES_DATA` holding the matter list. Add any `SITE_*` /
+   `PUBLISH_*` overrides here too. Generate a **service token** for the config
+   (this is the `DOPPLER_TOKEN` used by CI).
+2. **GitHub** — add the Doppler service token as a repository secret named
    `DOPPLER_TOKEN` (Settings → Secrets and variables → Actions).
-4. **GitHub Pages** — Settings → Pages → **Source: GitHub Actions**. The custom
+3. **GitHub Pages** — Settings → Pages → **Source: GitHub Actions**. The custom
    domain is set via [`CNAME`](CNAME) and preserved on every build.
+4. **Optional: instant rebuilds** — add a Doppler webhook on the `prd` config
+   that POSTs to `https://api.github.com/repos/mattschober/disputes.matt-schober.com/dispatches`
+   with body `{"event_type":"doppler-update"}` and an `Authorization: Bearer`
+   GitHub token that can trigger workflows on this repo. Without it, edits
+   appear at the next daily run or when you run the workflow by hand.
 
-After that, [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml)
-rebuilds and publishes on every push to `main`, once daily (cron), or on manual
-dispatch. Pull requests build for validation but do not deploy.
+[`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) rebuilds and
+publishes on every push to `main`, once daily, on manual dispatch, and on the
+Doppler webhook. Pull requests build for validation but do not deploy.
 
 ---
 
 ## Troubleshooting
 
-**`403 Forbidden` / `MISSING_SCOPES` — "The scope needed for this API call isn't
-available for public use."**
+**`DISPUTES_DATA is not valid JSON` / `has N problem(s)`.** Fix the listed
+entries in Doppler and re-run the workflow. The deploy job is skipped, so the
+previously published site stays up.
 
-The token in `HUBSPOT_SERVICE_KEY` cannot read the CRM object being requested.
-This is a credentials problem, not a code problem — no repo change fixes it.
-Check, in order:
-
-1. The token is a **Private App access token** from portal `244055979`, not a
-   developer API key and not a token from another portal.
-2. The Private App grants `crm.objects.deals.read`. Changing scopes in HubSpot
-   **regenerates the token** — copy the new value into Doppler.
-3. Doppler's `prd` config holds the updated `HUBSPOT_SERVICE_KEY`, and the
-   `DOPPLER_TOKEN` repo secret is a service token scoped to that config.
-
-The build fails loudly and the deploy job is skipped, so the previously
-published site stays up untouched while this is being fixed.
-
-**`400 Bad Request` on the search call.** Usually `PUBLISH_REQUIRE_MARKER=true`
-while the `publish_to_portal` property does not exist on Deals in HubSpot.
-Create the property first, or turn the flag off.
+**`DISPUTES_DATA is not set in Doppler`.** The `DOPPLER_TOKEN` repo secret is
+missing, or scoped to a config without `DISPUTES_DATA`.
 
 ---
 
@@ -150,8 +148,8 @@ Create the property first, or turn the flag off.
 ```
 scripts/
   config.mjs     # all portal/site configuration + env overrides
-  hubspot.mjs    # HubSpot fetch (deals + pipeline stages), pipeline guard, mock fallback
-  build.mjs      # transform deals -> disputes, render, emit dist/
+  source.mjs     # read + validate DISPUTES_DATA (or the mock file)
+  build.mjs      # transform matters -> public cards, render, emit dist/
   render.mjs     # HTML template
   serve.mjs      # local static preview server
 src/

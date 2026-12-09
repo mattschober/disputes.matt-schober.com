@@ -1,10 +1,11 @@
-// Build entrypoint: fetch legal-dispute data from HubSpot (or mock), transform
-// it into a public-safe shape, and emit a fully static site into dist/.
+// Build entrypoint: read the legal-dispute list from the Doppler secret (or the
+// mock file), transform it into a public-safe shape, and emit a fully static
+// site into dist/.
 //
 //   node scripts/build.mjs
 //
 // In CI this is run as `doppler run -- node scripts/build.mjs`, so Doppler
-// injects HUBSPOT_SERVICE_KEY (and any SITE_*/PUBLISH_* overrides) into the
+// injects DISPUTES_DATA (and any SITE_*/PUBLISH_* overrides) into the
 // environment.
 
 import { mkdir, writeFile, copyFile, readdir } from 'node:fs/promises';
@@ -12,18 +13,8 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
-import {
-  config,
-  FALLBACK_STAGES,
-  STAGE_LABEL_OVERRIDES,
-  stateForStageLabel,
-} from './config.mjs';
-import {
-  fetchDisputeDeals,
-  fetchPipelineStages,
-  loadMockDeals,
-  hasToken,
-} from './hubspot.mjs';
+import { config, STATUS_LABEL_OVERRIDES, stateForStageLabel } from './config.mjs';
+import { loadMatters, hasSecretData } from './source.mjs';
 import { renderPage } from './render.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -31,7 +22,7 @@ const ROOT = join(__dirname, '..');
 const DIST = join(ROOT, 'dist');
 const SRC = join(ROOT, 'src');
 
-/** Strip HTML tags and collapse whitespace from HubSpot rich-text content. */
+/** Strip any HTML tags and collapse whitespace in free-text descriptions. */
 function toPlainText(html = '') {
   return html
     .replace(/<[^>]*>/g, ' ')
@@ -62,38 +53,31 @@ function amountFor(raw) {
   });
 }
 
-/** Resolve a stage id to its public label and semantic state. */
-function stageFor(stageId, stageMap) {
-  const override = STAGE_LABEL_OVERRIDES[stageId];
-
-  if (stageMap && stageMap[stageId]) {
-    const label = override || stageMap[stageId].label;
-    // State always derives from HubSpot's real label, not the public override,
-    // so "Closed Won" still colours as closed after being relabelled.
-    return { statusLabel: label, state: stateForStageLabel(stageMap[stageId].label) };
-  }
-  if (FALLBACK_STAGES[stageId]) {
-    const { label, state } = FALLBACK_STAGES[stageId];
-    return { statusLabel: override || label, state };
-  }
-  return { statusLabel: 'On Record', state: 'open' };
+/** Resolve a free-text status to its public label and semantic state. */
+function statusFor(raw) {
+  const label = String(raw).trim();
+  // State derives from the real label, not the public override, so
+  // "Closed Won" still colours as closed after being relabelled.
+  return {
+    statusLabel: STATUS_LABEL_OVERRIDES[label.toLowerCase()] || label,
+    state: stateForStageLabel(label),
+  };
 }
 
-/** Map a HubSpot deal into the public dispute shape used by the template. */
-function toDispute(deal, stageMap) {
-  const p = deal.properties || {};
-  const { statusLabel, state } = stageFor(p.dealstage, stageMap);
+/** Map a matter from the data source into the public shape the template uses. */
+function toDispute(m) {
+  const { statusLabel, state } = statusFor(m.status);
 
   return {
-    reference: referenceFor(p.hs_object_id || deal.id),
-    subject: p.dealname || 'Untitled Matter',
-    description: config.publish.includeDescriptions ? toPlainText(p.description || '') : '',
+    reference: m.reference ? String(m.reference).trim() : referenceFor(m.id),
+    subject: String(m.caption).trim(),
+    description: config.publish.includeDescriptions ? toPlainText(m.description || '') : '',
     statusLabel,
     state,
-    amount: amountFor(p.amount),
-    filed: p.createdate || null,
-    updated: p.hs_lastmodifieddate || null,
-    closed: state === 'closed' ? p.closedate || null : null,
+    amount: amountFor(m.amount),
+    filed: m.opened || null,
+    updated: m.updated || null,
+    closed: state === 'closed' ? m.closed || null : null,
   };
 }
 
@@ -108,29 +92,18 @@ async function copyStatic() {
 }
 
 async function main() {
-  const live = hasToken();
+  const live = hasSecretData();
   console.log(live
-    ? '🔐 HUBSPOT_SERVICE_KEY detected — fetching live data from HubSpot.'
-    : 'ℹ️  No HUBSPOT_SERVICE_KEY — building from mock/disputes.sample.json.');
+    ? `🔐 ${config.data.secretName} detected — building from the Doppler secret.`
+    : `ℹ️  No ${config.data.secretName} — building from mock/disputes.sample.json.`);
 
-  let deals;
-  let stageMap = null;
-  if (live) {
-    // Stage labels are optional, so fetch them first and let a scope failure
-    // there degrade to built-in labels rather than racing the required call.
-    stageMap = await fetchPipelineStages();
-    deals = await fetchDisputeDeals();
-  } else {
-    deals = await loadMockDeals();
-  }
-
-  const disputes = deals
-    .map((d) => toDispute(d, stageMap))
+  const disputes = (await loadMatters())
+    .map(toDispute)
     .sort((a, b) => new Date(b.filed || 0) - new Date(a.filed || 0));
 
   const meta = {
     generatedAt: new Date().toISOString(),
-    source: live ? 'HubSpot (live)' : 'sample data',
+    source: live ? 'maintained record' : 'sample data',
     count: disputes.length,
   };
 
